@@ -63,7 +63,7 @@ tool.run@1 → 微信
 
 | 项 | 默认 | 说明 |
 |---|---|---|
-| `keepNewline` | `true` | `true`=正文换行原样发送；`false`=把 `\n` 压成空格 |
+| `keepNewline` | `true` | `true`=正文换行原样传给宿主；`false`=把 `\n` 压成空格。真正换行还需宿主走前台通道，见「多行文本」 |
 | `relayEnabled` | `true` | 是否开启受管转发 |
 | `relayBind` | `0.0.0.0` | 绑定地址：`127.0.0.1` / `0.0.0.0` / `::1` |
 | `relayPort` | `8790` | 监听端口，0–65535 |
@@ -117,13 +117,24 @@ curl -s -X POST "http://<局域网IP>:8790/" \
 
 ### 多行文本
 
-在 `text` 里直接写换行即可（settings `keepNewline=true` 时原样发送）：
+在 `text` 里直接写换行即可：
 
 ```json
 { "capability": "tool.run@1", "id": "xmding", "input": { "action": "send", "to": "文件传输助手", "text": "第一行\n第二行\n第三行" } }
 ```
 
-旧版会把内部 `\n` 替换成 VT（U+000B）绕过旧发送器；新协议不保证该行为，默认原样发送。若发现换行被压成空格，设 `keepNewline:false` 可显式压空格（语义与旧版一致）。
+**换行能否真正落地，取决于两个开关，缺一不可：**
+
+1. 插件 settings `keepNewline=true`（默认）——`plugin.js:106` 只在 `keepNewline=false` 时把 `\n` 压成空格；为 `true` 时插件把 `\n` 原样传给宿主。
+2. **宿主发送通道**——这是关键。宿主的后台发送器 `bridge/bg_sender.py:1462` 会把 `\n` 强制折叠成空格（`re.sub(r"[ \t]*\n[ \t\n]*", " ", ...)`），所以只要还走后台通道，单条消息里的换行一定被吃掉。只有走**前台剪贴板通道**，`\n` 才会原样粘贴进输入框，在同一个气泡内分成多行。
+
+> 已按方案 A 关闭宿主后台发送：把 `data\config.json` 与根目录 `config.json` 的 `wechat.backgroundSend` 都改为 `false`（备份 `D:\dsh\default\config.json.bak-20261211`）。桥接真正读的是 `data\config.json`（`bridge/engine.py:63`），改完约 3 秒会打「配置已热更新」日志即生效，无需重启桥接。
+>
+> **代价**：这是全局开关。此后所有发给桥接的消息都走前台通道，每条会抢微信焦点、准备约 5~10 秒，发送期间不要动鼠标键盘。这是不改宿主代码前提下，单条消息内真换行的唯一路径。
+
+特殊字符路线（U+0085 NEL 等）已实测无效——微信不把它们渲染成换行，不要再用。
+
+**回滚**：把两份 `config.json` 的 `backgroundSend` 改回 `true`（根目录那份可直接用备份覆盖），等一条「配置已热更新」日志即恢复后台零焦点发送；此时换行会退回成空格。
 
 ### 发图片
 
