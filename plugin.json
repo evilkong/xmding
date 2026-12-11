@@ -1,15 +1,37 @@
 {
-  "Id": "xmding",
-  "Name": "小咪叮",
-  "Author": "atroy",
-  "Version": "1.1.1",
-  "MinAppVersion": "4.1.2",
-  "appEpoch": 1,
-  "Description": "按群名 / 人名 / 备注 / wxid 或会话 ID，向指定群聊或个人主动发消息，支持文字、语音与图片，支持 dryRun 预检和投递回执查询；v1.1.1 起内置独立监听转发，可绕过宿主插件接口的仅本机限制。",
-  "ResultLabel": "发送结果",
-  "Api": 4,
-  "Kind": "tool",
-  "Hooks": ["tool.run", "app.start", "app.stop", "timer.tick"],
-  "Permissions": ["system.full"],
-  "ExecutionTimeoutMs": 45000
+  "format": "whale-plugin/1",
+  "level": 4,
+  "id": "xmding",
+  "name": "小咪叮",
+  "author": "atroy",
+  "version": "2.0.5",
+  "minAppVersion": "4.3.0",
+  "description": "按会话 ID 或联系人名称发送文字、语音或图片，支持 dryRun 预检、投递回执查询和由宿主管理的 HTTP 转发监听。",
+  "entry": "plugin.js",
+  "runtime": "node-full",
+  "provides": {
+    "tool.run@1": { "mode": "tool", "scope": "manual" },
+    "app.start@1": { "mode": "observe", "scope": "all" },
+    "app.stop@1": { "mode": "observe", "scope": "all" }
+  },
+  "calls": [
+    "contacts.list@1",
+    "message.send@1",
+    "message.sendImage@1",
+    "message.status@1",
+    "relay.start@1",
+    "relay.status@1",
+    "relay.stop@1"
+  ],
+  "settingsSchema": {
+    "type": "object",
+    "properties": {
+      "keepNewline": { "type": "boolean", "title": "保留换行", "description": "默认原样保留换行。" },
+      "relayEnabled": { "type": "boolean", "title": "启用受管转发", "description": "默认开启；监听由宿主管理，撤销授权后自动关闭。" },
+      "relayBind": { "type": "string", "enum": ["127.0.0.1", "0.0.0.0", "::1"], "title": "监听地址", "description": "默认 0.0.0.0。" },
+      "relayPort": { "type": "integer", "minimum": 0, "maximum": 65535, "title": "监听端口", "description": "默认 8790。" }
+    },
+    "additionalProperties": false
+  },
+  "executionTimeoutMs": 45000
 }

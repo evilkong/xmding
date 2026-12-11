@@ -1,0 +1,53 @@
+{
+  "id": "xmding",
+  "name": "小咪叮",
+  "author": "atroy",
+  "version": "2.0.5",
+  "format": "whale-plugin/1",
+  "level": 4,
+  "entry": "plugin.js",
+  "runtime": "node-full",
+  "provides": {
+    "tool.run@1": {
+      "mode": "tool",
+      "scope": "manual"
+    },
+    "app.start@1": {
+      "mode": "observe",
+      "scope": "all"
+    },
+    "app.stop@1": {
+      "mode": "observe",
+      "scope": "all"
+    }
+  },
+  "calls": [
+    "contacts.list@1",
+    "message.send@1",
+    "message.sendImage@1",
+    "message.status@1",
+    "relay.start@1",
+    "relay.status@1",
+    "relay.stop@1"
+  ],
+  "minAppVersion": "4.3.0",
+  "file": "xmding-2.0.5.zip",
+  "bytes": 4907,
+  "sha256": "1aa37feb6c6f068b8ad0b81f83a4843010c76b14760b6525dc03162b590aeec7",
+  "files": [
+    "plugin.json",
+    "plugin.js"
+  ],
+  "grant": {
+    "epoch": "00000000-0000-4000-8000-000000000001",
+    "packageHash": "1aa37feb6c6f068b8ad0b81f83a4843010c76b14760b6525dc03162b590aeec7",
+    "manifestHash": "96e7512fb40a69e8347692eeec404286025aa9bbb678b929afed2711460090c3",
+    "entryHash": "0aba9003d1f318a2ee8db40108bc8bd246fc99c354cb6954b465c7b26feac0e6",
+    "settings": {
+      "keepNewline": true,
+      "relayEnabled": true,
+      "relayBind": "0.0.0.0",
+      "relayPort": 8790
+    }
+  }
+}

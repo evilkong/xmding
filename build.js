@@ -2,15 +2,18 @@
 'use strict';
 
 /**
- * xmding 构建脚本 —— 只依赖 Node 内置模块，不需要 npm install。
+ * xmding 构建脚本 —— whale-plugin/1（4 级 Node 插件）
  *
- *   node build.js            生成 dist/xmding-<version>.zip + 校验信息
- *   node build.js --local    额外部署到本机 WhaleGirl（相当于本地试装）
+ *   node build.js            生成 dist/xmding-<version>.zip + dist/xmding-<version>.json
+ *   node build.js --local    额外部署到本机 WhaleGirl，并生成 grant.json 授权
  *
- * 产物严格遵循《鲸鲸插件市场规范》的 Api 4 包要求：
- *   - ZIP 根目录只有两个文件：plugin.json、plugin.js
- *   - 包上限 16 MiB，代码上限 8 MiB，UTF-8、CommonJS
- *   - 不带 README / 安装器 / 子目录（那些会被视为不合规）
+ * 新运行时契约（已取证）：
+ *   - ZIP 根目录只有 plugin.json + plugin.js；上限 16 MiB / entry 8 MiB
+ *   - data/plugins/<id>/ 下放 plugin.json、plugin.js、grant.json、data/
+ *   - grant.json 的 manifestHash / entryHash 是磁盘原始字节的 sha256
+ *   - packageHash 只需 64-hex，本脚本用 ZIP 的 sha256（可复现）
+ *   - epoch 只需 UUID 格式，本脚本用固定常量保证同输入同产物
+ *   - 不再写旧 flow.json / flow-grant.json / .enabled
  */
 
 const fs = require('node:fs');
@@ -22,10 +25,32 @@ const HERE = __dirname;
 const SRC_FILES = ['plugin.json', 'plugin.js'];
 const DIST = path.join(HERE, 'dist');
 
-/* 规范上限（单位：字节） */
 const LIMITS = {
   zip: 16 * 1024 * 1024,
+  manifest: 32 * 1024,
   code: 8 * 1024 * 1024,
+  settings: 64 * 1024,
+};
+
+// 固定 epoch：只校验 UUID 格式，用常量让构建可复现。
+const GRANT_EPOCH = '00000000-0000-4000-8000-000000000001';
+
+const PROVIDERS = ['tool.run@1', 'app.start@1', 'app.stop@1'];
+const CALLS = [
+  'contacts.list@1',
+  'message.send@1',
+  'message.sendImage@1',
+  'message.status@1',
+  'relay.start@1',
+  'relay.status@1',
+  'relay.stop@1',
+];
+
+const DEFAULT_SETTINGS = {
+  keepNewline: true,
+  relayEnabled: true,
+  relayBind: '0.0.0.0',
+  relayPort: 8790,
 };
 
 const GREEN = (s) => (process.stdout.isTTY ? `\x1b[32m${s}\x1b[0m` : s);
@@ -37,12 +62,12 @@ function die(msg) {
   process.exit(1);
 }
 
+function sha256(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
 /* ------------------------------------------------------- 最小 ZIP 写入器 */
 
-/**
- * 只用 zlib 生成标准 ZIP（deflate）。
- * 不引第三方库，保证构建环境干净可复现。
- */
 function crc32(buf) {
   let c;
   const table = crc32.table || (crc32.table = (() => {
@@ -59,7 +84,6 @@ function crc32(buf) {
   return (crc ^ -1) >>> 0;
 }
 
-/** DOS 时间戳：固定成 1980-01-01，保证构建可复现（同输入 → 同字节）。 */
 const DOS_TIME = 0;
 const DOS_DATE = 33; // 1980-01-01
 
@@ -72,16 +96,15 @@ function zipStore(entries) {
     const nameBuf = Buffer.from(entry.name, 'utf8');
     const data = entry.data;
     const compressed = zlib.deflateRawSync(data, { level: 9 });
-    // 压缩没变小就存原文
     const useDeflate = compressed.length < data.length;
     const payload = useDeflate ? compressed : data;
     const method = useDeflate ? 8 : 0;
     const crc = crc32(data);
 
     const local = Buffer.alloc(30);
-    local.writeUInt32LE(0x04034b50, 0);      // 本地文件头签名
-    local.writeUInt16LE(20, 4);              // 需要版本 2.0
-    local.writeUInt16LE(0x0800, 6);          // 标志：文件名 UTF-8
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
     local.writeUInt16LE(method, 8);
     local.writeUInt16LE(DOS_TIME, 10);
     local.writeUInt16LE(DOS_DATE, 12);
@@ -89,14 +112,14 @@ function zipStore(entries) {
     local.writeUInt32LE(payload.length, 18);
     local.writeUInt32LE(data.length, 22);
     local.writeUInt16LE(nameBuf.length, 26);
-    local.writeUInt16LE(0, 28);              // 无 extra
+    local.writeUInt16LE(0, 28);
 
     locals.push(local, nameBuf, payload);
 
     const central = Buffer.alloc(46);
-    central.writeUInt32LE(0x02014b50, 0);    // 中央目录签名
-    central.writeUInt16LE(20, 4);            // 创建版本
-    central.writeUInt16LE(20, 6);            // 需要版本
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
     central.writeUInt16LE(0x0800, 8);
     central.writeUInt16LE(method, 10);
     central.writeUInt16LE(DOS_TIME, 12);
@@ -105,12 +128,12 @@ function zipStore(entries) {
     central.writeUInt32LE(payload.length, 20);
     central.writeUInt32LE(data.length, 24);
     central.writeUInt16LE(nameBuf.length, 28);
-    central.writeUInt16LE(0, 30);            // extra
-    central.writeUInt16LE(0, 32);            // comment
-    central.writeUInt16LE(0, 34);            // 磁盘号
-    central.writeUInt16LE(0, 36);            // 内部属性
-    central.writeUInt32LE(0, 38);            // 外部属性
-    central.writeUInt32LE(offset, 42);       // 本地头偏移
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
 
     centrals.push(central, nameBuf);
     offset += local.length + nameBuf.length + payload.length;
@@ -118,7 +141,7 @@ function zipStore(entries) {
 
   const centralBuf = Buffer.concat(centrals);
   const end = Buffer.alloc(22);
-  end.writeUInt32LE(0x06054b50, 0);          // 中央目录结束签名
+  end.writeUInt32LE(0x06054b50, 0);
   end.writeUInt16LE(0, 4);
   end.writeUInt16LE(0, 6);
   end.writeUInt16LE(entries.length, 8);
@@ -132,107 +155,6 @@ function zipStore(entries) {
 
 /* ------------------------------------------------------------ 清单校验 */
 
-function validateManifest(manifest, version) {
-  const errs = [];
-  const need = ['Id', 'Name', 'Author', 'Version', 'MinAppVersion', 'Description', 'ResultLabel', 'Api', 'Kind'];
-
-  for (const key of need) {
-    if (manifest[key] === undefined || manifest[key] === '') errs.push(`缺少必填字段 ${key}`);
-  }
-
-  // ID 规则：小写字母开头，只用小写字母、数字、短横线
-  if (manifest.Id && !/^[a-z][a-z0-9-]*$/.test(manifest.Id)) {
-    errs.push(`Id 必须小写字母开头且只含小写字母/数字/短横线，当前：${manifest.Id}`);
-  }
-  if (!/^\d+\.\d+\.\d+$/.test(manifest.Version || '')) {
-    errs.push(`Version 必须是 x.y.z，当前：${manifest.Version}`);
-  }
-  if (String(manifest.Version) !== version) {
-    errs.push(`plugin.json 的 Version（${manifest.Version}）与构建版本（${version}）不一致`);
-  }
-  if (manifest.Api !== 4) errs.push(`本包只面向 Api 4，当前 Api=${manifest.Api}`);
-
-  if (!Array.isArray(manifest.Permissions) || manifest.Permissions.length !== 1
-      || manifest.Permissions[0] !== 'system.full') {
-    errs.push('Permissions 必须是 ["system.full"]');
-  }
-  if (!Array.isArray(manifest.Hooks) || manifest.Hooks.length === 0) {
-    errs.push('Hooks 必须是非空数组');
-  }
-  if (manifest.Kind === 'tool' && !manifest.Hooks.includes('tool.run')) {
-    errs.push('Kind=tool 时 Hooks 必须含 tool.run');
-  }
-
-  const ms = manifest.ExecutionTimeoutMs;
-  if (ms !== undefined && (!Number.isInteger(ms) || ms < 100 || ms > 120000)) {
-    errs.push(`ExecutionTimeoutMs 必须在 100–120000 之间，当前 ${ms}`);
-  }
-
-  // ---- 代次兼容 ----
-  // 本包策略：只支持旧 4.x 体系（appEpoch 1），不支持正式代 1.x。
-  // 单代包用整数 appEpoch 简写，不写 appCompatibility 数组；
-  // 顶层 MinAppVersion 仍是旧代真实范围（4.x）。
-  const compat = manifest.appCompatibility;
-  const epoch = manifest.appEpoch;
-
-  if (compat !== undefined) {
-    if (!Array.isArray(compat) || compat.length < 1 || compat.length > 2) {
-      errs.push('appCompatibility 必须是 1–2 项的数组');
-    } else {
-      const seen = new Set();
-      for (const item of compat) {
-        const e = item && item.appEpoch;
-        if (e !== 1 && e !== 2) errs.push(`appEpoch 只允许 1 或 2，当前 ${e}`);
-        if (seen.has(e)) errs.push(`appEpoch ${e} 重复`);
-        seen.add(e);
-        if (!item || typeof item.minAppVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(item.minAppVersion)) {
-          errs.push('appCompatibility 每项必须有合法 minAppVersion');
-        }
-        if (item && item.maxAppVersion !== undefined) {
-          if (!/^\d+\.\d+\.\d+$/.test(item.maxAppVersion)) {
-            errs.push('maxAppVersion 格式非法');
-          } else if (cmpVersion(item.maxAppVersion, item.minAppVersion) < 0) {
-            errs.push(`maxAppVersion(${item.maxAppVersion}) 不能小于 minAppVersion(${item.minAppVersion})`);
-          }
-        }
-      }
-    }
-    // 规范：顶层 MinAppVersion 必须保留「旧代」真实范围，不能写成 1.x
-    if (manifest.MinAppVersion && !manifest.MinAppVersion.startsWith('4.')) {
-      errs.push(`声明 appCompatibility 时，顶层 MinAppVersion 必须保留旧代范围（4.x），当前 ${manifest.MinAppVersion}`);
-    }
-    // 顶层 MaxAppVersion 是旧代上限，写死具体版本会把更新的旧客户端挡在外面。
-    if (manifest.MaxAppVersion !== undefined) {
-      errs.push(
-        '不要写顶层 MaxAppVersion：它是旧代上限，会把 4.1.7+ 等更新客户端挡在外面；'
-        + '需要限制上限请用 appCompatibility 里对应项的 maxAppVersion'
-      );
-    }
-  } else {
-    // 单代简写
-    if (epoch === undefined) {
-      errs.push('单代包必须声明 appEpoch（本包为 1，表示仅旧 4.x 体系）');
-    } else if (epoch !== 1 && epoch !== 2) {
-      errs.push(`appEpoch 只允许 1 或 2（0 视同 1），当前 ${epoch}`);
-    } else if (epoch === 1) {
-      // 旧代必须遵守 4.1.0 / 4.1.2 的最低版本约定
-      const min = String(manifest.MinAppVersion || '');
-      if (!min.startsWith('4.')) {
-        errs.push(`appEpoch=1 时 MinAppVersion 必须是旧代 4.x，当前 ${min}`);
-      } else if (cmpVersion(min, '4.1.2') < 0) {
-        errs.push(`Api 4 插件最低需要 4.1.2，当前 MinAppVersion=${min}`);
-      }
-    } else if (epoch === 2) {
-      const min = String(manifest.MinAppVersion || '');
-      if (!min.startsWith('1.')) {
-        errs.push(`appEpoch=2 时 MinAppVersion 必须是正式代 1.x，当前 ${min}`);
-      }
-    }
-  }
-
-  return errs;
-}
-
 function cmpVersion(a, b) {
   const pa = String(a).split('.').map(Number);
   const pb = String(b).split('.').map(Number);
@@ -242,28 +164,115 @@ function cmpVersion(a, b) {
   return 0;
 }
 
+function validateManifest(manifest) {
+  const errs = [];
+  const required = ['format', 'level', 'id', 'name', 'author', 'version',
+    'minAppVersion', 'description', 'entry', 'runtime', 'provides', 'calls'];
+  for (const key of required) {
+    if (manifest[key] === undefined || manifest[key] === '') errs.push(`缺少必填字段 ${key}`);
+  }
+
+  if (manifest.format !== 'whale-plugin/1') errs.push(`format 必须是 whale-plugin/1，当前 ${manifest.format}`);
+  if (manifest.level !== 4) errs.push(`level 必须是 4，当前 ${manifest.level}`);
+  if (manifest.id && !/^[a-z][a-z0-9-]{0,47}$/.test(manifest.id)) errs.push(`id 非法：${manifest.id}`);
+  if (manifest.version && !/^\d+\.\d+\.\d+$/.test(manifest.version)) errs.push(`version 非法：${manifest.version}`);
+  if (manifest.minAppVersion && cmpVersion(manifest.minAppVersion, '4.3.0') < 0) {
+    errs.push('minAppVersion 至少 4.3.0（4 级新协议最低版本）');
+  }
+  if (manifest.entry !== 'plugin.js') errs.push('entry 必须是 plugin.js');
+  if (manifest.runtime !== 'node-full') errs.push('runtime 必须是 node-full');
+
+  if (cmpVersion(String(manifest.version || '0.0.0'), '2.0.5') < 0) {
+    errs.push('version 必须 >= 2.0.5（升级版从 2.0.5 起）');
+  }
+
+  for (const name of PROVIDERS) {
+    if (!manifest.provides || !manifest.provides[name]) errs.push(`provides 缺少 ${name}`);
+  }
+  if (manifest.provides) {
+    const rule = { 'tool.run@1': ['tool', 'manual'], 'app.start@1': ['observe', 'all'], 'app.stop@1': ['observe', 'all'] };
+    for (const [name, decl] of Object.entries(manifest.provides)) {
+      if (!rule[name]) { errs.push(`未知的 provides 声明 ${name}`); continue; }
+      if (!decl || decl.mode !== rule[name][0] || decl.scope !== rule[name][1]) {
+        errs.push(`${name} 的 mode/scope 错误，应为 ${rule[name].join('/')}`);
+      }
+    }
+  }
+  if (!Array.isArray(manifest.calls) || manifest.calls.join(',') !== CALLS.join(',')) {
+    errs.push(`calls 必须恰好是 ${CALLS.join(',')}`);
+  }
+  if (manifest.settingsSchema && manifest.settingsSchema.type !== 'object') {
+    errs.push('settingsSchema.type 必须是 object');
+  }
+  const ms = manifest.executionTimeoutMs;
+  if (ms !== undefined && (!Number.isInteger(ms) || ms < 100 || ms > 120000)) {
+    errs.push(`executionTimeoutMs 必须在 100–120000 之间，当前 ${ms}`);
+  }
+  return errs;
+}
+
+/* ------------------------------------------------------------ 授权生成 */
+
+function readSettings() {
+  const candidates = [
+    path.join(HERE, 'settings.json'),
+    path.join(HERE, 'settings.local.json'),
+  ];
+  for (const file of candidates) {
+    if (!fs.existsSync(file)) continue;
+    try {
+      const value = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('不是对象');
+      return { ...DEFAULT_SETTINGS, ...value };
+    } catch (err) {
+      die(`${path.basename(file)} 不是合法 JSON 对象：${err.message}`);
+    }
+  }
+  return { ...DEFAULT_SETTINGS };
+}
+
+function makeGrant(manifest, manifestBytes, entryBytes, zipBytes, settings) {
+  const settingsBytes = Buffer.from(JSON.stringify(settings), 'utf8');
+  if (settingsBytes.length > LIMITS.settings) {
+    die(`settings 序列化后 ${settingsBytes.length} 字节，超过 ${LIMITS.settings}`);
+  }
+  return {
+    enabled: true,
+    level: 4,
+    epoch: GRANT_EPOCH,
+    packageHash: sha256(zipBytes),
+    manifestHash: sha256(manifestBytes),
+    entryHash: sha256(entryBytes),
+    fullAccess: true,
+    nodeFullConfirmed: true,
+    chatConfirmed: false,
+    approvedProviders: PROVIDERS.slice(),
+    approvedCalls: CALLS.slice(),
+    approvedDataAccess: [],
+    settings,
+  };
+}
+
 /* ---------------------------------------------------------------- 主流程 */
 
 function main() {
   const deployLocal = process.argv.includes('--local');
 
-  console.log(`\n${DIM('xmding 构建')}\n`);
+  console.log(`\n${DIM('xmding 构建（whale-plugin/1）')}\n`);
 
-  // 1) 读清单
   const manifestFile = path.join(HERE, 'plugin.json');
   if (!fs.existsSync(manifestFile)) die('缺少 plugin.json');
+  const manifestBytes = fs.readFileSync(manifestFile);
   let manifest;
   try {
-    manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8').replace(/^\uFEFF/, ''));
+    manifest = JSON.parse(manifestBytes.toString('utf8').replace(/^\uFEFF/, ''));
   } catch (err) {
     die(`plugin.json 不是合法 JSON：${err.message}`);
   }
+  if (manifestBytes.length > LIMITS.manifest) die('plugin.json 超过 32 KiB');
+  console.log(`  插件：${manifest.id}  v${manifest.version}  level ${manifest.level}`);
 
-  const version = String(manifest.Version || '');
-  console.log(`  插件：${manifest.Id}  v${version}  Api ${manifest.Api}  ${manifest.Kind}`);
-
-  // 2) 校验清单
-  const errs = validateManifest(manifest, version);
+  const errs = validateManifest(manifest);
   if (errs.length) {
     console.error(`\n${RED('清单不合规：')}`);
     for (const e of errs) console.error(`    ✗ ${e}`);
@@ -271,76 +280,72 @@ function main() {
   }
   console.log(`  ${GREEN('✓')} 清单校验通过`);
 
-  // 3) 读源码
   const sourceFile = path.join(HERE, 'plugin.js');
   if (!fs.existsSync(sourceFile)) die('缺少 plugin.js');
-  const source = fs.readFileSync(sourceFile, 'utf8');
-
+  const entryBytes = fs.readFileSync(sourceFile);
+  const source = entryBytes.toString('utf8');
   if (!source.trim()) die('plugin.js 是空的');
-  const codeBytes = Buffer.byteLength(source);
-  if (codeBytes > LIMITS.code) {
-    die(`代码 ${codeBytes} 字节超过上限 ${LIMITS.code} 字节（8 MiB）`);
+  if (entryBytes.length > LIMITS.code) die(`代码 ${entryBytes.length} 字节超过 8 MiB`);
+  if (!/exports\.providers|module\.exports|require\s*\(/.test(source)) {
+    die('plugin.js 缺少 exports.providers（新协议必须导出 providers）');
   }
-  // 必须是 CommonJS
-  if (!/require\s*\(|module\.exports|exports\./.test(source)) {
-    die('plugin.js 看起来不是 CommonJS（缺少 require / module.exports / exports）');
-  }
-  console.log(`  ${GREEN('✓')} 源码 ${codeBytes} 字节，CommonJS`);
+  console.log(`  ${GREEN('✓')} 源码 ${entryBytes.length} 字节，导出 providers`);
 
-  // 4) 打包：根目录只有两个文件
   const entries = SRC_FILES.map((name) => ({
-    name: name,
+    name,
     data: fs.readFileSync(path.join(HERE, name)),
   }));
   const zip = zipStore(entries);
-
-  if (zip.length > LIMITS.zip) {
-    die(`包 ${zip.length} 字节超过上限 ${LIMITS.zip} 字节（16 MiB）`);
-  }
+  if (zip.length > LIMITS.zip) die(`包 ${zip.length} 字节超过 16 MiB`);
 
   fs.mkdirSync(DIST, { recursive: true });
-  const zipName = `${manifest.Id}-${version}.zip`;
+  const zipName = `${manifest.id}-${manifest.version}.zip`;
   const zipPath = path.join(DIST, zipName);
   fs.writeFileSync(zipPath, zip);
-
-  const sha = crypto.createHash('sha256').update(zip).digest('hex');
+  const zipSha = sha256(zip);
   console.log(`  ${GREEN('✓')} 已生成 ${DIM('dist/' + zipName)}（${zip.length} 字节）`);
-  console.log(`  ${GREEN('✓')} SHA-256 ${sha}`);
+  console.log(`  ${GREEN('✓')} SHA-256 ${zipSha}`);
 
-  // 5) 写校验信息（供投稿和自检使用）
+  const settings = readSettings();
+  const grant = makeGrant(manifest, manifestBytes, entryBytes, zip, settings);
+
   const meta = {
-    id: manifest.Id,
-    name: manifest.Name,
-    author: manifest.Author,
-    version: version,
-    api: manifest.Api,
-    kind: manifest.Kind,
-    hooks: manifest.Hooks,
-    permissions: manifest.Permissions,
-    minAppVersion: manifest.MinAppVersion,
-    maxAppVersion: manifest.MaxAppVersion,
-    appCompatibility: manifest.appCompatibility,
+    id: manifest.id,
+    name: manifest.name,
+    author: manifest.author,
+    version: manifest.version,
+    format: manifest.format,
+    level: manifest.level,
+    entry: manifest.entry,
+    runtime: manifest.runtime,
+    provides: manifest.provides,
+    calls: manifest.calls,
+    minAppVersion: manifest.minAppVersion,
     file: zipName,
     bytes: zip.length,
-    sha256: sha,
+    sha256: zipSha,
     files: SRC_FILES,
-    // 不写构建时间：否则每次构建这个文件都变，git diff 全是噪音，
-    // 也破坏了「同输入 → 同产物」的可复现性。发版时间交给 git commit 记录。
+    grant: {
+      epoch: grant.epoch,
+      packageHash: grant.packageHash,
+      manifestHash: grant.manifestHash,
+      entryHash: grant.entryHash,
+      settings: grant.settings,
+    },
   };
-  fs.writeFileSync(path.join(DIST, `${manifest.Id}-${version}.json`),
+  fs.writeFileSync(path.join(DIST, `${manifest.id}-${manifest.version}.json`),
     JSON.stringify(meta, null, 2) + '\n', 'utf8');
-  console.log(`  ${GREEN('✓')} 已写入校验信息 dist/${manifest.Id}-${version}.json`);
+  console.log(`  ${GREEN('✓')} 已写入校验信息 dist/${manifest.id}-${manifest.version}.json`);
 
-  // 6) 可选：部署到本机做本地试装
-  if (deployLocal) deployToLocal(manifest, source);
+  if (deployLocal) deployToLocal(manifest, { manifestBytes, entryBytes, grant });
 
   console.log(`\n${GREEN('构建完成。')}\n`);
   console.log(`  安装包：${DIM(zipPath)}`);
-  console.log(`  本地安装：鲸鲸 →「插件市场 → 从本地安装」选择该 ZIP\n`);
+  console.log(`  本地部署：node build.js --local 已写入 WhaleGirl/data/plugins/${manifest.id}/\n`);
 }
 
-/** 把插件直接装到本机 WhaleGirl（等价于本地试装，便于回归测试）。 */
-function deployToLocal(manifest, source) {
+/** 部署到本机 WhaleGirl：新运行时目录结构 + 授权，并清掉旧协议遗留文件。 */
+function deployToLocal(manifest, artifacts) {
   const candidates = [
     process.env.WHALE_ROOT,
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'WhaleGirl'),
@@ -359,38 +364,28 @@ function deployToLocal(manifest, source) {
     return;
   }
 
-  // 内核实际读取的 flow.json 结构与清单不同：它把源码内联进去。
-  const flow = {
-    id: manifest.Id,
-    api: 4,
-    kind: manifest.Kind,
-    hooks: manifest.Hooks,
-    permissions: manifest.Permissions,
-    executionTimeoutMs: manifest.ExecutionTimeoutMs || 30000,
-    // timer.tick 保活周期（秒）：插件靠它自检并重建独立监听转发器。
-    intervalSeconds: 30,
-    settings: {},
-    javascript: source,
-  };
-
   const pluginsDir = path.join(root, 'data', 'plugins');
-  fs.mkdirSync(pluginsDir, { recursive: true });
+  const installDir = path.join(pluginsDir, manifest.id);
+  const dataDir = path.join(installDir, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
 
-  const flowPath = path.join(pluginsDir, `${manifest.Id}.flow.json`);
-  fs.writeFileSync(flowPath, JSON.stringify(flow), 'utf8');
+  fs.writeFileSync(path.join(installDir, 'plugin.json'), artifacts.manifestBytes);
+  fs.writeFileSync(path.join(installDir, 'plugin.js'), artifacts.entryBytes);
+  fs.writeFileSync(path.join(installDir, 'grant.json'),
+    JSON.stringify(artifacts.grant, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(path.join(dataDir, 'settings.json'),
+    JSON.stringify(artifacts.grant.settings, null, 2) + '\n', 'utf8');
 
-  // hash 必须等于 flow.json 的磁盘字节
-  const hash = crypto.createHash('sha256').update(fs.readFileSync(flowPath)).digest('hex');
+  // 旧协议遗留：新运行时不读它们，留着会被旧 javascriptPlugins 路径误加载。
+  for (const name of [`${manifest.id}.flow.json`, `${manifest.id}.flow-grant.json`, `${manifest.id}.enabled`]) {
+    const legacy = path.join(pluginsDir, name);
+    if (fs.existsSync(legacy)) fs.unlinkSync(legacy);
+  }
 
-  fs.writeFileSync(path.join(pluginsDir, `${manifest.Id}.flow-grant.json`),
-    JSON.stringify({ enabled: true, fullAccess: true, hash, settings: {} }), 'utf8');
-  fs.writeFileSync(path.join(pluginsDir, `${manifest.Id}.enabled`), '', 'utf8');
-
-  fs.mkdirSync(path.join(pluginsDir, `${manifest.Id}.data`), { recursive: true });
-  fs.writeFileSync(path.join(pluginsDir, `${manifest.Id}.data`, 'plugin.js'), source, 'utf8');
-
-  console.log(`  ${GREEN('✓')} 已部署到本机 ${DIM(root)}`);
-  console.log(`    ${DIM('授权 hash')} ${hash}`);
+  console.log(`  ${GREEN('✓')} 已部署到本机 ${DIM(installDir)}`);
+  console.log(`    ${DIM('packageHash')} ${artifacts.grant.packageHash}`);
+  console.log(`    ${DIM('manifestHash')} ${artifacts.grant.manifestHash}`);
+  console.log(`    ${DIM('entryHash')} ${artifacts.grant.entryHash}`);
 }
 
 main();
